@@ -11,6 +11,7 @@ from lex.legislation.models import (
     Commentary,
     CommentaryCitation,
     GeographicalExtent,
+    Legislation,
     LegislationWithContent,
     Paragraph,
     Schedule,
@@ -139,7 +140,7 @@ class XMLParser(ABC):
             return ", ".join([mapping[extent] for extent in extent.split("+")])
 
     def map_extent(self, extent: str) -> List[GeographicalExtent]:
-        """Convert the extent content field to a unoform string.
+        """Convert the extent content field to a uniform string.
 
         Args:
             extent (str): The original restrict_extent field, not in a human-readable format.
@@ -448,6 +449,273 @@ class EUXMLParser(XMLParser):
         return commentary_refs
 
 
+class FormexXMLParser(XMLParser):
+    """Parser for Formex XML format (EU legislation)."""
+    
+    def __init__(self, reference_finder: ReferenceFinder):
+        super().__init__(reference_finder)
+        # Override the markdown parser to use FormexMarkdownParser
+        from lex.legislation.parser.xml_to_text_parser import FormexMarkdownParser
+        self.markdown_parser = FormexMarkdownParser()
+    
+    def parse(self, soup: BeautifulSoup) -> LegislationWithContent:
+        """Parse Formex XML content into a Legislation object."""
+        
+        # Extract metadata from Formex structure
+        bib_instance = soup.find("BIB.INSTANCE")
+        no_doc = bib_instance.find("NO.DOC") if bib_instance else None
+        date_element = bib_instance.find("DATE") if bib_instance else None
+        document_ref = bib_instance.find("DOCUMENT.REF") if bib_instance else None
+        
+        # Construct ID and URI
+        if no_doc:
+            year = no_doc.find("YEAR").text if no_doc.find("YEAR") else "unknown"
+            current = no_doc.find("NO.CURRENT").text if no_doc.find("NO.CURRENT") else "unknown"
+            id = f"eur/{year}/{current}"
+            uri = f"http://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:3{year}R{current}"
+        else:
+            id = "eur/unknown/unknown"
+            uri = "http://eur-lex.europa.eu/legal-content/EN/TXT/"
+        
+        # Extract title from TITLE/TI element
+        title_element = soup.find("TITLE")
+        if title_element:
+            ti_element = title_element.find("TI")
+            if ti_element:
+                title = ti_element.get_text(strip=True)
+            else:
+                title = title_element.get_text(strip=True)
+        else:
+            title = "EU Regulation"
+        
+        # Extract enactment date from DATE element
+        enactment_date = None
+        if date_element and date_element.get("ISO"):
+            try:
+                enactment_date = datetime.strptime(date_element.get("ISO"), "%Y%m%d").date()
+            except ValueError:
+                pass
+        
+        # Extract publisher from COM element in NO.DOC
+        publisher = "European Union"
+        if no_doc and no_doc.find("COM"):
+            com_text = no_doc.find("COM").text
+            if com_text:
+                publisher = f"European {com_text}"
+        
+        # Extract status - Formex documents are typically "revised" (retained EU law)
+        status = "revised"
+        
+        # Parse content
+        sections, schedules, commentaries = self.parse_content(soup, id)
+        
+        return LegislationWithContent(
+            id=id,
+            uri=uri,
+            title=title,
+            description=title,
+            enactment_date=enactment_date,
+            valid_date=enactment_date,
+            modified_date=enactment_date,
+            publisher=publisher,
+            category="euretained",
+            type="eur",
+            year=enactment_date.year if enactment_date else None,
+            number=no_doc.find("NO.CURRENT").text if no_doc and no_doc.find("NO.CURRENT") else None,
+            status=status,
+            extent=[GeographicalExtent.UK],
+            number_of_provisions=0,
+            sections=list(sections.values()),
+            schedules=list(schedules.values()),
+            commentaries=commentaries,
+        )
+    
+    def parse_content(
+        self, xml_soup: BeautifulSoup, legislation_id: str
+    ) -> Tuple[Dict[str, Section], Dict[str, Schedule], Dict[str, Commentary]]:
+        """Parse Formex XML content into sections, schedules, and commentaries."""
+        
+        sections = {}
+        schedules = {}
+        commentaries = {}
+        
+        # Find the main content in ENACTING.TERMS
+        enacting_terms = xml_soup.find("ENACTING.TERMS")
+        if not enacting_terms:
+            return sections, schedules, commentaries
+        
+        # Process divisions (chapters, sections)
+        for division in enacting_terms.find_all("DIVISION"):
+            section = self._parse_division(division, [GeographicalExtent.UK], legislation_id)
+            if section:
+                sections[section.id] = section
+        
+        # Process articles directly under ENACTING.TERMS (not in divisions)
+        standalone_articles = []
+        for article in enacting_terms.find_all("ARTICLE", recursive=False):
+            if not any(article in division.descendants for division in enacting_terms.find_all("DIVISION")):
+                standalone_articles.append(article)
+        
+        if standalone_articles:
+            section = self._parse_division_articles(standalone_articles, [GeographicalExtent.UK], legislation_id)
+            if section:
+                sections[section.id] = section
+        
+        # Process schedules (ANNEX elements)
+        for annex in xml_soup.find_all("ANNEX"):
+            schedule = self._parse_schedule(annex, [GeographicalExtent.UK], legislation_id)
+            if schedule:
+                schedules[schedule.id] = schedule
+        
+        # Formex XML doesn't have Commentary elements like CLML
+        # NOTES are citations, not editorial comments about amendments
+        
+        return sections, schedules, commentaries
+    
+    def _parse_division(self, element: Tag, extent: List[GeographicalExtent], legislation_id: str) -> Section:
+        """Parse a Formex DIVISION element into a Section."""
+        
+        # Extract title
+        title_element = element.find("TITLE")
+        title = title_element.get_text(strip=True) if title_element else ""
+        
+        # Use markdown parser for text extraction
+        text = self.markdown_parser.parse_element(element).lstrip("\n")
+        
+        # Extract articles
+        articles = element.find_all("ARTICLE")
+        paragraphs = []
+        
+        for article in articles:
+            article_paragraph = self._parse_article(article, legislation_id)
+            if article_paragraph:
+                paragraphs.append(article_paragraph)
+        
+        # Create section ID
+        section_id = f"{legislation_id}-section-{len(paragraphs)}"
+        
+        section = Section(
+            id=section_id,
+            uri=f"http://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:{legislation_id}",
+            number="",
+            title=title,
+            text=text,
+            extent=extent,
+            paragraphs=paragraphs,
+            citations=[],
+            legislation_id=legislation_id,
+        )
+        
+        # Find references in title and text
+        section.references = self.reference_finder.find_references(section.id, section.text)
+        
+        return section
+    
+    def _parse_division_articles(self, articles: List[Tag], extent: List[GeographicalExtent], legislation_id: str) -> Section:
+        """Parse articles not in divisions into a default section."""
+        
+        paragraphs = []
+        for article in articles:
+            article_paragraph = self._parse_article(article, legislation_id)
+            if article_paragraph:
+                paragraphs.append(article_paragraph)
+        
+        if paragraphs:
+            section_id = f"{legislation_id}-section-default"
+            
+            # Create a container element for markdown parsing
+            from bs4 import BeautifulSoup
+            container = BeautifulSoup("<div></div>", "html.parser")
+            for article in articles:
+                container.div.append(article)
+            
+            # Use markdown parser for text extraction
+            text = self.markdown_parser.parse_element(container.div).lstrip("\n")
+            
+            section = Section(
+                id=section_id,
+                uri=f"http://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:{legislation_id}",
+                number="",
+                title="Articles",
+                text=text,
+                extent=extent,
+                paragraphs=paragraphs,
+                citations=[],
+                legislation_id=legislation_id,
+            )
+            
+            # Find references in text
+            section.references = self.reference_finder.find_references(section.id, section.text)
+            
+            return section
+        return None
+    
+    def _parse_schedule(self, element: Tag, extent: List[GeographicalExtent], legislation_id: str) -> Schedule:
+        """Parse a Formex ANNEX element into a Schedule."""
+        
+        # Extract title
+        title_element = element.find("TITLE")
+        title = title_element.get_text(strip=True) if title_element else "Annex"
+        
+        # Use markdown parser for text extraction
+        text = self.markdown_parser.parse_element(element).lstrip("\n")
+        
+        # Create schedule ID
+        schedule_id = f"{legislation_id}-schedule-{title.lower().replace(' ', '-')}"
+        
+        schedule = Schedule(
+            id=schedule_id,
+            uri=f"http://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:{legislation_id}",
+            number="",
+            title=title,
+            text=text,
+            extent=extent,
+            paragraphs=[],
+            citations=[],
+            legislation_id=legislation_id,
+        )
+        
+        # Find references in text
+        schedule.references = self.reference_finder.find_references(schedule.id, schedule.text)
+        
+        return schedule
+    
+
+    
+
+    
+    def _parse_article(self, element: Tag, legislation_id: str) -> Paragraph:
+        """Parse a Formex ARTICLE element into a Paragraph."""
+        
+        # Extract title and subtitle
+        title = element.find("TI.ART").get_text(strip=True) if element.find("TI.ART") else ""
+        subtitle = element.find("STI.ART").get_text(strip=True) if element.find("STI.ART") else ""
+        
+        # Use markdown parser for text extraction
+        text = self.markdown_parser.parse_element(element).lstrip("\n")
+        
+        # Create paragraph ID
+        article_id = element.get("IDENTIFIER", "")
+        paragraph_id = f"{legislation_id}-article-{article_id}" if article_id else f"{legislation_id}-article-{title}"
+        
+        paragraph = Paragraph(
+            id=paragraph_id,
+            uri=f"http://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:{legislation_id}",
+            number=article_id if article_id else "",
+            text=text,
+            legislation_id=legislation_id,
+            paragraph_id=paragraph_id,
+        )
+        
+        # Find references
+        paragraph.references = self.reference_finder.find_references(paragraph_id, text)
+        
+        # Find commentary references (Formex doesn't have CLML-style commentaries)
+        paragraph.commentary_refs = []
+        
+        return paragraph
+
+
 class UKXMLParser(XMLParser):
     """Parser for UK legislation XML format.
 
@@ -725,6 +993,8 @@ class LegislationParser:
 
         if soup.find("EURetained"):
             return EUXMLParser(PatternReferenceFinder(EUReferencePatterns()))
+        elif soup.find("ACT"):  # Formex XML
+            return FormexXMLParser(PatternReferenceFinder(EUReferencePatterns()))
         return UKXMLParser(PatternReferenceFinder(UKReferencePatterns()))
 
     def parse(self, xml_content: str) -> LegislationWithContent:
