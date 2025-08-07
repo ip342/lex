@@ -8,7 +8,9 @@ class SkipElement:
     """Sentinel class to indicate that an element should be completely skipped in parsing."""
 
 
-class CLMLMarkdownParser:
+class MarkdownParser:
+    """Base class for XML to markdown parsers."""
+    
     def __init__(self):
         self.skip_next_pnumber = False
 
@@ -49,6 +51,85 @@ class CLMLMarkdownParser:
             return text_content + " "
         return None
 
+    def _parse_known_tag(self, element: Tag, indent_level: int) -> str:
+        """Override this method in subclasses to handle specific XML tags."""
+        return None
+
+    def _parse_unknown_tag(self, element: Tag, indent_level: int) -> str:
+        # If it's anything else, add the text stripped with a newline
+        return element.text.strip() + " "
+
+    def _regex_edits(self, result: str) -> str:
+        regex_edits = [
+            (r"“ ", r"“"),  # note how this isn't a standard double quote character
+            (r" ”", r"”"),
+        ]
+
+        for edit in regex_edits:
+            result = re.sub(edit[0], edit[1], result)
+
+        return result
+
+    def _format_pnumber(self, element: BeautifulSoup, indent_level: int) -> str:
+        indent = "\t" * indent_level
+        return f"\n{indent}{element.text.strip()}) "
+
+    def _format_block_amendment(self, element: BeautifulSoup, indent_level) -> str:
+        # This implementation probably isn't perfect. It means that block amendments will always have at least the same indent level as the surrounding text.
+        # We could probably make this more context aware.
+
+        content = self.parse_element(element, indent_level + 1, recurse_only=True)
+        indent = "\t" * indent_level
+
+        return re.sub(r"\n", f"\n{indent}", content)
+
+    def _format_pblock(self, element: BeautifulSoup, indent_level: int) -> str:
+        result = ""
+        starts_with = None
+
+        # Check if Title is a direct child element
+        for child in element.children:
+            if isinstance(child, Tag) and child.name == "Title":
+                starts_with = f"*{child.text.strip()}*\n"
+            else:
+                result += self.parse_element(child, indent_level)
+
+        if starts_with:
+            result = starts_with + result
+
+        return result
+
+    def _format_pgroup(self, element: BeautifulSoup, indent_level: int) -> str:
+        """Override this method in subclasses to handle group formatting."""
+        pass
+
+    def _format_part(self, element: BeautifulSoup, indent_level: int) -> str:
+        result = ""
+        starts_with = ""
+
+        for child in element.children:
+            if isinstance(child, Tag) and child.name == "Number":
+                starts_with += f"## {child.text.strip()}\n"
+
+            elif isinstance(child, Tag) and child.name == "Title":
+                starts_with += f"## {child.text.strip()}\n"
+
+            else:
+                result += self.parse_element(child, indent_level)
+
+        if starts_with:
+            starts_with += "\n"
+            result = starts_with + result
+
+        return result
+
+    def _format_list_item(self, element: BeautifulSoup, indent_level: int) -> str:
+        indent = "\t" * (indent_level + 1)
+        content = self.parse_element(element, indent_level + 1, recurse_only=True)
+        return f"\n{indent}- {content.strip()}"
+
+
+class CLMLMarkdownParser(MarkdownParser):
     def _parse_known_tag(self, element: Tag, indent_level: int) -> str:
         if element.name == "Pnumber":
             if self.skip_next_pnumber:
@@ -105,50 +186,6 @@ class CLMLMarkdownParser:
 
         return None
 
-    def _parse_unknown_tag(self, element: Tag, indent_level: int) -> str:
-        # If it's anything else, add the text stripped with a newline
-        return element.text.strip() + " "
-
-    def _regex_edits(self, result: str) -> str:
-        regex_edits = [
-            (r"“ ", r"“"),  # note how this isn't a standard double quote character
-            (r" ”", r"”"),
-        ]
-
-        for edit in regex_edits:
-            result = re.sub(edit[0], edit[1], result)
-
-        return result
-
-    def _format_pnumber(self, element: BeautifulSoup, indent_level: int) -> str:
-        indent = "\t" * indent_level
-        return f"\n{indent}{element.text.strip()}) "
-
-    def _format_block_amendment(self, element: BeautifulSoup, indent_level) -> str:
-        # This implementation probably isn't perfect. It means that block amendments will always have at least the same indent level as the surrounding text.
-        # We could probably make this more context aware.
-
-        content = self.parse_element(element, indent_level + 1, recurse_only=True)
-        indent = "\t" * indent_level
-
-        return re.sub(r"\n", f"\n{indent}", content)
-
-    def _format_pblock(self, element: BeautifulSoup, indent_level: int) -> str:
-        result = ""
-        starts_with = None
-
-        # Check if Title is a direct child element
-        for child in element.children:
-            if isinstance(child, Tag) and child.name == "Title":
-                starts_with = f"*{child.text.strip()}*\n"
-            else:
-                result += self.parse_element(child, indent_level)
-
-        if starts_with:
-            result = starts_with + result
-
-        return result
-
     def _format_pgroup(self, element: BeautifulSoup, indent_level: int) -> str:
         result = ""
         starts_with = None
@@ -173,27 +210,86 @@ class CLMLMarkdownParser:
 
         return result
 
-    def _format_part(self, element: BeautifulSoup, indent_level: int) -> str:
-        result = ""
-        starts_with = ""
 
+class FormexMarkdownParser(MarkdownParser):
+
+    def _extract_content_from_children(self, element: Tag, indent_level: int, exclude_tags: list = None) -> str:
+        """Helper function to extract content from child elements, excluding specified tags"""
+        if exclude_tags is None:
+            exclude_tags = []
+        
+        content_parts = []
         for child in element.children:
-            if isinstance(child, Tag) and child.name == "Number":
-                starts_with += f"## {child.text.strip()}\n"
+            if isinstance(child, Tag) and child.name not in exclude_tags:
+                content_parts.append(self.parse_element(child, indent_level))
+        return "\n".join(content_parts)
 
-            elif isinstance(child, Tag) and child.name == "Title":
-                starts_with += f"## {child.text.strip()}\n"
+    def _parse_known_tag(self, element: Tag, indent_level: int) -> str:
+        if element.name == "NO.PARAG":
+            return self._format_pnumber(element, indent_level)
+        elif element.name == "ARTICLE":
+            return self._format_article(element, indent_level)
+        elif element.name == "PARAG":
+            return self._format_paragraph(element, indent_level)
+        elif element.name == "ALINEA":
+            return self._format_alinea(element, indent_level)
+        elif element.name in ["TITLE", "TXT", "LIST", "P", "PREAMBLE", "RECITAL", "ANNEX", "ENACTING.TERMS"]:
+            return self.parse_element(element, indent_level, recurse_only=True)
+        elif element.name == "ITEM":
+            return self._format_list_item(element, indent_level)
+        elif element.name in ["DIVISION", "CHAPTER"]:
+            return self._format_division(element, indent_level)
+        else:
+            return self._parse_unknown_tag(element, indent_level)
 
-            else:
-                result += self.parse_element(child, indent_level)
+    def _format_article(self, element: Tag, indent_level: int) -> str:
+        result = []
+        title = element.find("TI.ART")
+        if title:
+            result.append(self.parse_element(title, indent_level))
+        subtitle = element.find("STI.ART")
+        if subtitle:
+            result.append(self.parse_element(subtitle, indent_level))
+        
+        content = self._extract_content_from_children(element, indent_level, ["TI.ART", "STI.ART"])
+        if content:
+            result.append(content)
+        return "\n".join(result)
 
-        if starts_with:
-            starts_with += "\n"
-            result = starts_with + result
+    def _format_paragraph(self, element: Tag, indent_level: int) -> str:
+        result = []
+        number = element.find("NO.PARAG")
+        if number:
+            result.append(self.parse_element(number, indent_level))
+        
+        content = self._extract_content_from_children(element, indent_level, ["NO.PARAG"])
+        if content:
+            result.append(content)
+        return "\n".join(result)
 
-        return result
+    def _format_alinea(self, element: Tag, indent_level: int) -> str:
+        return self._extract_content_from_children(element, indent_level)
 
-    def _format_list_item(self, element: BeautifulSoup, indent_level: int) -> str:
-        indent = "\t" * (indent_level + 1)
-        content = self.parse_element(element, indent_level + 1, recurse_only=True)
-        return f"\n{indent}- {content.strip()}"
+    def _format_division(self, element: Tag, indent_level: int) -> str:
+        result = []
+        title = element.find("TI")
+        if title:
+            result.append(f"## {self.parse_element(title, indent_level)}")
+        subtitle = element.find("STI")
+        if subtitle:
+            result.append(f"### {self.parse_element(subtitle, indent_level)}")
+        
+        content = self._extract_content_from_children(element, indent_level, ["TI", "STI"])
+        if content:
+            result.append(content)
+        return "\n".join(result)
+
+    def _format_list_item(self, element: Tag, indent_level: int) -> str:
+        number = element.find("NO.P")
+        if number:
+            number_text = self.parse_element(number, indent_level)
+            content = self._extract_content_from_children(element, indent_level, ["NO.P"])
+            return f"{number_text} {content}"
+        else:
+            content = self._extract_content_from_children(element, indent_level)
+            return f"- {content}"
